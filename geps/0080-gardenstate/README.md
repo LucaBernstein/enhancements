@@ -2,13 +2,13 @@
 
 ## Summary
 
-Disaster recovery for Gardener landscapes currently involves many manual steps, distributed separate backup contents, and little automation assistance from the platform itself.
-This proposal introduces `GardenState`, a state payload stored in a native Kubernetes `v1.Secret`, to automate Garden restoration into a replacement runtime cluster.
-It bundles the `Garden`, persisted secrets, operator `Extension` definitions, and extension controller state. The virtual Garden's etcd backup remains separate.
+Disaster recovery for Gardener landscapes currently involves many manual steps, distributed backup contents, and little automation assistance from the platform itself.
+This proposal introduces `GardenState`, a state payload stored in a native Kubernetes `Secret`, to automate Garden restoration into a replacement runtime cluster.
+It bundles the `Garden`, `persist=true`-labeled `Secret`s, operator `Extension` definitions, and extension controller state. The virtual Garden's etcd backup remains separate.
 
 ## Motivation
 
-Recovery currently requires manually identifying resources and restoring them in the correct order, including status needed to preserve credentials and encryption keys.
+Recovery currently requires manually identifying resources and restoring them in the correct order, including resource `.status` subresources needed to preserve credentials and encryption keys.
 `GardenState` replaces this resource inventory with one backup artifact and moves restoration ordering and HA etcd bootstrap into testable operator code.
 External backup tooling and storage remain the landscape operator's choice.
 
@@ -23,7 +23,7 @@ External backup tooling and storage remain the landscape operator's choice.
 - Automating backup scheduling or off-cluster storage of the `GardenState` `Secret`. This remains the responsibility of the landscape operator.
 - Replacing the virtual Garden etcd backup or embedding its contents in `GardenState`.
 - Provisioning the replacement runtime cluster or fencing actors in the previous runtime cluster.
-- Capturing provider-internal state that is not exposed through the supported extension resources' `.status.state` or `.status.resources`, or through persisted secrets.
+- Capturing provider-internal state that is not exposed through the supported extension resources' `.status.state` or `.status.resources`, or through `persist=true`-labeled `Secret`s.
 
 ## Proposal
 
@@ -33,16 +33,16 @@ An interrupted bootstrap must be resumed before reconciliation is allowed.
 
 ### Notes/Constraints/Caveats
 
-- Apply the state Secret before operator startup; applying it later requires a restart. Its namespace must exist, and operator installation must supply the `Garden` and operator `Extension` CRDs before bootstrap.
-- Recovery requires a usable etcd backup and valid external-resource credentials, including backup storage and DNS. Required secrets not captured by the collection rules must be supplied separately.
-- Disable or fence actors in the previous runtime cluster to prevent competing updates. Preserve a copy of the etcd backup before recovery.
-- Use the same Gardener version as the source landscape and adjust runtime-specific settings, such as changed network CIDRs, in the saved `Garden` spec where necessary.
+- The landscape operator must apply the `GardenState` `Secret` before `gardener-operator` startup; applying it later requires a restart. Its namespace must exist, and operator installation must supply the `Garden` and operator `Extension` CRDs before bootstrap.
+- Recovery requires a usable etcd backup and valid external-resource credentials, including backup storage and DNS. The landscape operator must supply required secrets not captured by the collection rules separately.
+- The landscape operator must disable or fence actors in the previous runtime cluster to prevent competing updates and preserve a copy of the etcd backup before recovery.
+- The landscape operator must use the same Gardener version as the source landscape and adjust runtime-specific settings, such as changed network CIDRs, in the saved `Garden` spec in `garden.json` where necessary.
 
 ### Risks and Mitigations
 
 - Collection is not atomic across resources or with etcd. The recovery point depends on reconciliation and external backup frequency; saved encryption keys and rotation status must match the etcd backup. Take a fresh backup before planned maintenance.
-- Missing secret labels or unexposed provider state can leave recovery inputs incomplete. Verify required dependencies and provider coverage through restoration tests.
-- Deleting a `Garden` while retaining its state Secret can trigger restoration on restart. Intentional teardown must account for removal of the state Secret.
+- Missing secret labels or unexposed provider state can leave recovery inputs incomplete. Gardener and extension maintainers must validate collection and restoration through automated tests; landscape operators should run periodic disaster-recovery drills for their configuration.
+- Successful `Garden` deletion also deletes its `GardenState` `Secret`. Recovery from accidental deletion requires an external backup.
 - The payload contains credentials and encryption keys. Restrict access through RBAC, configure Secret encryption at rest, and protect external backups independently.
 
 ## Design Details
@@ -50,8 +50,15 @@ An interrupted bootstrap must be resumed before reconciliation is allowed.
 ### Storage and Snapshot Contents
 
 The native `Secret` is named `garden-state`, stored in the runtime cluster's `garden` namespace, and labeled `gardener.cloud/purpose=garden-state`.
-Its `state.br` data key holds Brotli-compressed JSON, not a separately served API resource.
-The compressed payload must fit Kubernetes' 1 MiB Secret data limit; oversized payloads and failed writes must return an error, leaving the previous snapshot intact. Synchronization is retried; splitting across Secrets is outside this proposal.
+Its data is stored in two keys:
+
+- `garden.json`: Uncompressed JSON serialized from `GardenData`, containing the saved `Garden` metadata, spec, and status.
+- `state.br`: Brotli-compressed JSON serialized from `GardenState`, containing operator resources, operator Extension definitions, extension controller state, referenced resources, and format metadata (`apiVersion` and `kind`).
+
+Neither payload is a separately served API resource. The bootstrapper decodes each key into its corresponding type. Format metadata in `state.br` identifies the format of both payloads.
+The operator writes both keys in one Secret update so they belong to the same snapshot.
+For runtime-specific spec adjustments, the landscape operator decodes `garden.json` from the Secret's base64 representation, edits it, and replaces that key without decompressing `state.br`.
+Brotli is retained to reduce bulk payload size, not as a guarantee that every landscape fits. The combined decoded data size of all Secret keys must fit Kubernetes' 1 MiB limit; oversized payloads and failed writes must return an error, leaving the previous snapshot intact. Synchronization is retried; splitting across Secrets is outside this proposal.
 
 After successful reconciliation, the operator collects:
 
@@ -60,34 +67,30 @@ After successful reconciliation, the operator collects:
 - **Operator `Extension` definitions:** Name, labels, annotations, and spec of non-deleting `operator.gardener.cloud` `Extension` resources. Lifecycle metadata and status are omitted; their controllers recompute installation conditions.
 - **Extension controller state:** `.status.state`, `.status.resources`, and referenced resource contents for non-deleting `extensions.gardener.cloud` `BackupEntry`, `DNSRecord`, and `Extension` resources in the `garden` namespace. Entries without state or references are omitted. This collection is independent of `persist=true`.
 
-Suggested `GardenState` struct:
+Suggested payload types: `GardenState` for `state.br` and `GardenData` for `garden.json`:
 
 ```golang
-// GardenState describes the state stored as Brotli-compressed JSON in a Secret.
+// GardenState describes the bulk restoration data stored as Brotli-compressed JSON in state.br.
 type GardenState struct {
 	metav1.TypeMeta `json:",inline"`
-	// Standard object metadata.
-	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	// Gardener holds the data required to restore resources deployed by the garden operator.
+	// OperatorResources holds the data required to restore resources deployed by the garden operator.
 	// +optional
-	Gardener []gardencorev1beta1.GardenerResourceData `json:"gardener,omitempty"`
-	// Garden holds the garden resource state needed for restore.
-	Garden GardenStateGarden `json:"garden,omitempty"`
+	OperatorResources []gardencorev1beta1.GardenerResourceData `json:"operatorResources,omitempty"`
 	// OperatorExtensions holds the definitions needed to reinstall extension controllers.
 	// +optional
-	OperatorExtensions []GardenStateExtension `json:"operatorExtensions,omitempty"`
-	// Extensions holds the state of custom resources reconciled by extension controllers in the runtime cluster.
+	OperatorExtensions []OperatorExtensionData `json:"operatorExtensions,omitempty"`
+	// ExtensionStates holds the state of custom resources reconciled by extension controllers in the runtime cluster.
 	// +optional
-	Extensions []gardencorev1beta1.ExtensionResourceState `json:"extensions,omitempty"`
-	// Resources holds the data of resources referred to by extension controller states.
+	ExtensionStates []gardencorev1beta1.ExtensionResourceState `json:"extensionStates,omitempty"`
+	// ReferencedResources holds the data of resources referred to by extension controller states.
 	// +optional
-	Resources []gardencorev1beta1.ResourceData `json:"resources,omitempty"`
+	ReferencedResources []gardencorev1beta1.ResourceData `json:"referencedResources,omitempty"`
 }
 
-// GardenStateGarden contains the Garden resource data persisted in a GardenState.
-// Only metadata needed for restoration is retained.
-type GardenStateGarden struct {
+// GardenData contains the Garden resource data stored as uncompressed JSON in garden.json.
+// It contains spec and status; object metadata is limited to fields needed for restoration.
+type GardenData struct {
 	// Name is the name of the Garden resource.
 	Name string `json:"name"`
 	// Labels are the labels of the Garden resource.
@@ -107,8 +110,8 @@ type GardenStateGarden struct {
 	Status GardenStatus `json:"status,omitempty"`
 }
 
-// GardenStateExtension contains an operator Extension definition without status or lifecycle metadata.
-type GardenStateExtension struct {
+// OperatorExtensionData contains an operator Extension definition without status or lifecycle metadata.
+type OperatorExtensionData struct {
 	// Name is the name of the Extension resource.
 	Name string `json:"name"`
 	// Labels are the labels of the Extension resource.
@@ -122,11 +125,17 @@ type GardenStateExtension struct {
 }
 ```
 
+### Garden Deletion
+
+The operator retains the last `GardenState` snapshot while deleting Garden components and does not synchronize new snapshots for a deleting `Garden`.
+After component cleanup succeeds, it deletes the `garden-state` Secret and confirms its absence before removing the Garden finalizer. Failed Secret deletion is retried and blocks finalizer removal.
+This prevents a completed deletion from triggering restoration on operator restart. External backups remain the safeguard against accidental deletion.
+
 ### Startup Bootstrap and Reconciliation Handoff
 
-Applying state and starting the operator constitute the administrator's recovery request; no additional annotation is required.
-Without state, startup continues normally. An existing `Garden` prevents a new bootstrap, but an interrupted bootstrap belonging to it must be resumed.
-The bootstrapper reads the state Secret by its well-known name.
+Applying the `GardenState` `Secret` and starting the operator constitute the administrator's recovery request; no additional annotation is required.
+Without `GardenState`, startup continues normally. An existing `Garden` prevents a new bootstrap, but an interrupted bootstrap belonging to it must be resumed.
+The bootstrapper reads the `GardenState` `Secret` by its well-known name.
 
 The bootstrapper performs the following steps before allowing Garden reconciliation:
 
@@ -161,15 +170,16 @@ Single-replica bootstrap avoids independently restoring several HA members but t
 
 ### Validation
 
-Tests must cover payload round-trips and limits, normal startup, complete resource and status restoration, and interruption/concurrency during bootstrap.
+Tests must cover two-key payload round-trips and combined size limits, edits to the saved Garden spec, normal startup, complete resource and status restoration, and interruption/concurrency during bootstrap.
+Deletion tests must verify snapshot retention during failed component cleanup, retries on Secret deletion failure, and no restoration after completed Garden deletion.
 An end-to-end test must restore into a replacement runtime cluster from an etcd backup, verify pre-disaster data and credentials, and exercise HA scale-up and credential-rotation states.
-Provider-specific validation is required before claiming coverage.
+Gardener and extension maintainers are responsible for automated collection and restoration tests, including provider-specific validation before claiming coverage. Landscape operators are not required to restore after every update; periodic drills validate their landscape configuration and separately supplied dependencies.
 
 ## Drawbacks
 
-- A single `Secret` imposes a hard size limit even with compression. Large state payloads require a future storage design if they cannot fit within that limit.
+- A single `Secret` imposes a hard 1 MiB data limit even with compression. `garden.json` contains one `Garden`; `state.br` grows with installed operator `Extension`s, extension state, and `persist=true` `Secret`s, including additional secrets during credential rotation. Shoot and Seed resources reside in the separately backed-up virtual Garden etcd, not in this payload. Payloads exceeding the combined limit require a future storage design, such as splitting across `Secret`s.
 - Bootstrap adds startup complexity; regressions can affect normal startup as well as recovery.
-- Startup-only restoration requires ordering the state application before operator startup, or restarting the operator after applying the state.
+- Startup-only restoration requires applying `GardenState` before operator startup, or restarting the operator after applying `GardenState`.
 - Snapshot freshness is coupled to reconciliation frequency and external backup frequency, without atomicity with the etcd backup.
 
 ## Alternatives
@@ -178,12 +188,12 @@ Provider-specific validation is required before claiming coverage.
 
 | Approach | Administrator workflow | Tradeoff |
 | --- | --- | --- |
-| 1. Create `Garden` before state | Create a paused `Garden` using a `wait-for-state` operation, apply state, then request `restore`. | Requires several ordered actions and correct annotations; the separately supplied `Garden` may drift from the saved state. |
-| 2. Create `Garden` after state with explicit restore intent | Install the operator, apply state, then create `Garden` with a `restore` operation. | Explicit intent, but still requires a separately supplied `Garden` and correct annotation. |
-| 3. Infer restoration on `Garden` creation | Install the operator, apply state, then create `Garden`; the reconciler detects existing state and restores. | Fewer annotations, but implicit behavior and possible drift between the supplied `Garden` and saved state. |
-| 4. Annotate `GardenState` to request restoration | Install the operator, apply state, then annotate the Secret to request restoration. | Explicit intent and no startup ordering constraint, but requires an additional controller and action. |
-| 5. Restore automatically when `GardenState` appears | Install the operator, then apply state; a controller creates and restores the embedded `Garden`. | No startup ordering constraint, but introduces a continuously active restoration trigger and an additional controller. |
-| 6. Restore during operator startup | Apply state, then start the operator; bootstrap restores the embedded `Garden` when none exists. | Minimal recovery actions and no separate `Garden` manifest, but requires startup ordering and a safe, resumable bootstrap. |
+| 1. Create `Garden` before `GardenState` | Create a paused `Garden` using a `wait-for-state` operation, apply `GardenState`, then request `restore`. | Requires several ordered actions and correct annotations; the separately supplied `Garden` may drift from the saved state. |
+| 2. Create `Garden` after `GardenState` with explicit restore intent | Install the operator, apply `GardenState`, then create `Garden` with a `restore` operation. | Explicit intent, but still requires a separately supplied `Garden` and correct annotation. |
+| 3. Infer restoration on `Garden` creation | Install the operator, apply `GardenState`, then create `Garden`; the reconciler detects existing `GardenState` and restores. | Fewer annotations, but implicit behavior and possible drift between the supplied `Garden` and saved state. |
+| 4. Annotate `GardenState` to request restoration | Install the operator, apply `GardenState`, then annotate its Secret to request restoration. | Explicit intent and no startup ordering constraint, but requires an additional controller and action. |
+| 5. Restore automatically when `GardenState` appears | Install the operator, then apply `GardenState`; a controller creates and restores the embedded `Garden`. | No startup ordering constraint, but introduces a continuously active restoration trigger and an additional controller. |
+| 6. Restore during operator startup | Apply `GardenState`, then start the operator; bootstrap restores the embedded `Garden` when none exists. | Minimal recovery actions and no separate `Garden` manifest, but requires startup ordering and a safe, resumable bootstrap. |
 
 Option 6 is chosen for minimal recovery actions, a `Garden` restored from the same snapshot as its dependencies, and no continuously active restoration controller.
 It trades startup ordering and bootstrap coordination for fewer manual steps.
@@ -191,7 +201,7 @@ Options 1 through 3 need not embed the `Garden`, but require independently suppl
 
 ### State Storage and Backup
 
-- **Dedicated CRD:** Offers API/schema validation but must be installed before applying state. There is no inherent circular dependency if installation tooling supplies it. A `Secret` is preferred for sensitive data, configured Secret encryption at rest, and pre-CRD application.
+- **Dedicated CRD:** Offers API/schema validation but must be installed before applying `GardenState`. There is no inherent circular dependency if installation tooling supplies it. A `Secret` is preferred for sensitive data, configured Secret encryption at rest, and pre-CRD application.
 - **Documentation only:** Less implementation effort, but retains manual restoration ordering and status patching instead of testing these in code.
 - **Direct object-store backup:** Couples recovery to storage clients, credentials, and encryption handling. External backup tooling keeps these choices with landscape operators.
 - **Generic resource backup:** Can back up `GardenState`, but does not replace restoration-specific ordering, status initialization, extension recovery, and HA etcd bootstrap.
